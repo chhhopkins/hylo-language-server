@@ -100,7 +100,30 @@ private struct CompilationHelper {
 /// time in the live-server path.
 public actor DocumentProvider {
 
-  private var documents: [AbsoluteURL: DocumentContext] = [:]
+  private struct ProjectModule: Hashable {
+    let manifest: URL
+    let name: String
+  }
+
+  private struct ProjectLoad {
+    let id = UUID()
+    let task: Task<CargoProject?, any Error>
+  }
+
+  private struct Analysis {
+    let id = UUID()
+    let task: Task<Program, any Error>
+  }
+
+  private var documents: [URL: DocumentContext] = [:]
+  private var openDocuments: [URL: Document] = [:]
+  private var workspaceRoots: [URL] = []
+  private var watchedFilesSupported = false
+  private var manifestsByDirectory: [URL: URL?] = [:]
+  private var cargoLoads: [URL: ProjectLoad] = [:]
+  private var cargoProjects: [URL: CargoProject] = [:]
+  private var cargoRevision = 0
+  private var projectPrograms: [ProjectModule: Analysis] = [:]
   public let logger: Logger
   let connection: JSONRPCClientConnection
   var workspaceFolders: [WorkspaceFolder] = []
@@ -138,9 +161,13 @@ public actor DocumentProvider {
   public func initialize(
     _ params: InitializeParams
   ) async throws(AnyJSONRPCResponseError) -> InitializationResponse {
-    if let w = params.workspaceFolders {
-      self.workspaceFolders = w
+    workspaceFolders = params.workspaceFolders ?? []
+    workspaceRoots = workspaceFolders.compactMap { Self.fileURL($0.uri) }
+    if workspaceRoots.isEmpty, let uri = params.rootUri, let root = Self.fileURL(uri) {
+      workspaceRoots = [root]
     }
+    watchedFilesSupported =
+      params.capabilities.workspace?.didChangeWatchedFiles?.dynamicRegistration == true
 
     logger.info(
       "Initialize in working directory: \(FileManager.default.currentDirectoryPath), with workspace folders: \(workspaceFolders)"
@@ -153,6 +180,67 @@ public actor DocumentProvider {
   public func changeWorkspaceFolders(added: [WorkspaceFolder], removed: [WorkspaceFolder]) async {
     workspaceFolders.removeAll { removed.contains($0) }
     workspaceFolders.append(contentsOf: added)
+    let removedRoots = removed.compactMap { Self.fileURL($0.uri) }
+    workspaceRoots.removeAll { removedRoots.contains($0) }
+    workspaceRoots.append(contentsOf: added.compactMap { Self.fileURL($0.uri) })
+    invalidateCargoProjects()
+  }
+
+  private static func fileURL(_ uri: String) -> URL? {
+    guard let url = URL(string: uri), url.isFileURL else { return nil }
+    return url.resolvingSymlinksInPath()
+  }
+
+  func registerProjectFileWatching() async {
+    guard watchedFilesSupported else { return }
+    let options = DidChangeWatchedFilesRegistrationOptions(watchers: [
+      FileSystemWatcher(globPattern: "**/Cargo.toml"),
+      FileSystemWatcher(globPattern: "**/*.hylo"),
+    ])
+    do {
+      let data = try JSONEncoder().encode(options)
+      let registration = Registration(
+        id: "hylo-cargo-project-files",
+        method: "workspace/didChangeWatchedFiles",
+        registerOptions: try JSONDecoder().decode(LSPAny.self, from: data))
+      let _: LSPAny? = try await connection.sendRequest(
+        .clientRegisterCapability(RegistrationParams(registrations: [registration]), { _ in }))
+    } catch {
+      logger.debug("Could not register Cargo project file watchers: \(error)")
+    }
+  }
+
+  func projectFilesChanged(_ changes: [FileEvent]) {
+    for change in changes {
+      guard let file = Self.fileURL(change.uri) else { continue }
+      if file.lastPathComponent == "Cargo.toml" {
+        invalidateCargoProjects()
+      } else if file.pathExtension == "hylo" {
+        if change.type == .changed {
+          invalidateAnalysis(for: AbsoluteURL(file))
+        } else {
+          invalidateCargoProjects()
+        }
+      }
+    }
+  }
+
+  private func invalidateCargoProjects() {
+    cargoRevision += 1
+    manifestsByDirectory.removeAll()
+    cargoLoads.removeAll()
+    cargoProjects.removeAll()
+    projectPrograms.removeAll()
+  }
+
+  private func invalidateAnalysis(for file: AbsoluteURL) {
+    let path = file.url.resolvingSymlinksInPath()
+    documents.removeValue(forKey: path)
+    for (manifest, project) in cargoProjects {
+      for name in project.affectedModules(by: path) {
+        projectPrograms.removeValue(forKey: ProjectModule(manifest: manifest, name: name))
+      }
+    }
   }
 
   public func isStdlibDocument(_ uri: AbsoluteURL) -> Bool {
@@ -255,8 +343,115 @@ public actor DocumentProvider {
 
   // MARK: - Program Building
 
-  /// Builds a complete program for a document
-  private func buildProgramForDocument(url: AbsoluteURL, text: String) async throws -> Program {
+  private func cargoManifest(for file: AbsoluteURL) -> URL? {
+    guard file.url.isFileURL else { return nil }
+    let directory = file.url.resolvingSymlinksInPath().deletingLastPathComponent()
+    if let cached = manifestsByDirectory[directory] { return cached }
+    guard
+      let root =
+        workspaceRoots
+        .filter({ directory.pathComponents.starts(with: $0.pathComponents) })
+        .max(by: { $0.pathComponents.count < $1.pathComponents.count })
+    else { return nil }
+
+    var cursor = directory
+    var manifest: URL?
+    while true {
+      let candidate = cursor.appendingPathComponent("Cargo.toml")
+      if FileManager.default.fileExists(atPath: candidate.path) {
+        manifest = candidate.resolvingSymlinksInPath()
+        break
+      }
+      if cursor.pathComponents == root.pathComponents { break }
+      cursor.deleteLastPathComponent()
+    }
+    manifestsByDirectory.updateValue(manifest, forKey: directory)
+    return manifest
+  }
+
+  private func cargoModule(for file: AbsoluteURL) async -> (ProjectModule, CargoProject)? {
+    while let manifest = cargoManifest(for: file) {
+      if let cached = cargoProjects[manifest] {
+        guard let owner = cached.owner(of: file.url) else { break }
+        return (ProjectModule(manifest: manifest, name: owner), cached)
+      }
+
+      let revision = cargoRevision
+      let load: ProjectLoad
+      if let cached = cargoLoads[manifest] {
+        load = cached
+      } else {
+        load = ProjectLoad(task: Task.detached { try CargoProject.load(from: manifest) })
+        cargoLoads[manifest] = load
+      }
+
+      do {
+        let project = try await load.task.value
+        guard revision == cargoRevision else { continue }
+        guard let project else { break }
+        cargoProjects[manifest] = project
+        guard let owner = project.owner(of: file.url) else { break }
+        return (ProjectModule(manifest: manifest, name: owner), project)
+      } catch {
+        guard revision == cargoRevision else { continue }
+        if cargoLoads[manifest]?.id == load.id {
+          cargoLoads.removeValue(forKey: manifest)
+          logger.error(
+            "Could not load Hylo Cargo project at \(manifest.path): \(error.localizedDescription)")
+        }
+        break
+      }
+    }
+
+    // A package can declare a source path outside the directory containing its manifest.
+    for (manifest, project) in cargoProjects.sorted(by: { $0.key.path < $1.key.path }) {
+      if let owner = project.owner(of: file.url) {
+        return (ProjectModule(manifest: manifest, name: owner), project)
+      }
+    }
+    return nil
+  }
+
+  private func cargoAnalysis(
+    for key: ProjectModule, project: CargoProject, document: Document, stdlib: AbsoluteURL
+  ) -> Analysis {
+    if let cached = projectPrograms[key] { return cached }
+    let buffers = openDocuments
+    let requestedPath = document.uri.url.resolvingSymlinksInPath()
+    let analysis = Analysis(
+      task: Task {
+        let base = try await getStandardLibraryProgram(root: stdlib).program
+        return try await Task.detached {
+          var helper = CompilationHelper()
+          helper.program = base
+          for module in try project.orderedModules(startingAt: key.name) {
+            let id = helper.program.demandModule(.init(module.name))
+            helper.program[id].addDependency(Module.standardLibraryName)
+            for dependency in module.imports {
+              helper.program[id].addDependency(.init(dependency))
+            }
+            let sources = try module.sources.map { file in
+              if file == requestedPath {
+                return SourceFile(name: document.uri.localFileName, contents: document.text)
+              }
+              if let open = buffers[file] {
+                return SourceFile(name: open.uri.localFileName, contents: open.text)
+              }
+              return try SourceFile(contentsOf: file)
+            }
+            await helper.parse(sources, into: id)
+            await helper.assignScopes(of: id)
+            await helper.assignTypes(of: id)
+          }
+          return helper.program
+        }.value
+      })
+    projectPrograms[key] = analysis
+    return analysis
+  }
+
+  /// Builds a program for a document outside a declared Cargo module.
+  private func buildStandaloneProgram(url: AbsoluteURL, text: String) async throws -> Program {
     let (standardLibrary, isStdlibDocument) = getStdlibPath(url)
 
     if isStdlibDocument {
@@ -315,88 +510,97 @@ public actor DocumentProvider {
 
   public func updateDocument(_ params: DidChangeTextDocumentParams) async throws {
     let uri = try AbsoluteURL(fromUrlString: params.textDocument.uri)
-
-    guard var document = documents[uri]?.doc else {
+    let path = uri.url.resolvingSymlinksInPath()
+    guard var document = openDocuments[path] else {
       throw DocumentProviderError("Could not find opened document: \(uri)")
     }
 
     try document.applyChanges(params.contentChanges, version: params.textDocument.version)
+    openDocuments[path] = document
+    invalidateAnalysis(for: uri)
 
-    // Rebuild program with updated content
-    documents[uri] = DocumentContext(
-      document,
-      program: try await buildProgramForDocument(url: uri, text: document.text))
-
-    logger.debug("Updated changed document: \(uri), version: \(document.version ?? -1)")
-
-    // Invalidate cached stdlib AST if the edited document is part of the stdlib
     let (stdlibPath, isStdlibDocument) = getStdlibPath(uri)
     if isStdlibDocument {
       invalidateStandardLibraryCache(for: stdlibPath)
+      projectPrograms.removeAll()
     }
   }
 
-  /// Signals that the client took over the ownership of the document.
-  ///
-  /// Further changes will be signaled by `textDocument/didChange`, and the `DocumentProvider` will
-  /// not read the document from disk until the next `textDocument/didClose` corresponding to this document.
-  ///
-  /// If the document has been implicitly registered before, this will override the existing context.
+  /// Keeps client text separate from disk-backed document contexts.
   public func registerDocument(_ params: DidOpenTextDocumentParams) async throws {
-    let doc = try Document(textDocument: params.textDocument)
-
-    // Build program for the document
-    let program = try await buildProgramForDocument(url: doc.uri, text: doc.text)
-    let context = DocumentContext(doc, program: program)
-
-    documents[doc.uri] = context
+    let document = try Document(textDocument: params.textDocument)
+    let file = document.uri.url.resolvingSymlinksInPath()
+    openDocuments[file] = document
+    invalidateAnalysis(for: document.uri)
   }
 
-  /// Signals that the client no longer manages the document.
-  ///
-  /// When further queries are invoked on this document, the server must read the contents from disk.
+  /// Returns to disk contents when the client releases its buffer.
   public func unregisterDocument(_ params: DidCloseTextDocumentParams) throws {
-    guard let validUrl = URL(string: params.textDocument.uri) else {
-      throw DocumentProviderError(
-        "Could not find opened document to remove at: \(params.textDocument.uri)")
+    let uri = try AbsoluteURL(fromUrlString: params.textDocument.uri)
+    let file = uri.url.resolvingSymlinksInPath()
+    guard openDocuments.removeValue(forKey: file) != nil else {
+      throw DocumentProviderError("Could not find opened document to remove at: \(uri)")
     }
-    guard let _ = documents.removeValue(forKey: AbsoluteURL(validUrl)) else {
-      throw DocumentProviderError("Could not find opened document to remove at: \(validUrl)")
-    }
+    invalidateAnalysis(for: uri)
   }
 
-  /// Reads the document from disk at `url`, given that it's not yet managed by the client.
-  ///
-  /// We cannot assume that the client has sent a `didOpen` notification before performing other LSP requests.
-  /// - See https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_didOpen
-  /// - See https://github.com/microsoft/language-server-protocol/issues/1912
-  func implicitlyRegisterDocument(url: AbsoluteURL) async throws -> DocumentContext {
+  private func document(at url: AbsoluteURL) throws -> Document {
+    if let open = openDocuments[url.url.resolvingSymlinksInPath()] {
+      return Document(uri: url, version: open.version, text: open.text)
+    }
     guard let text = try? String(contentsOf: url.url, encoding: .utf8) else {
       throw GetDocumentContextError.documentNotOpened(url)
     }
-
-    let document = Document(uri: url, version: 0, text: text)
-
-    do {
-      let program = try await buildProgramForDocument(url: url, text: text)
-      let context = DocumentContext(document, program: program)
-      documents[url] = context
-      return context
-    } catch {
-      logger.error("Failed to build program for implicitly registered document \(url): \(error)")
-      // Return context with empty program as fallback
-      let context = DocumentContext(document, program: Program())
-      documents[url] = context
-      return context
-    }
+    return Document(uri: url, version: 0, text: text)
   }
 
-  public func getDocumentContext(at: AbsoluteURL) async throws -> DocumentContext {
-    if let d = documents[at] {
-      return d
+  public func getDocumentContext(at url: AbsoluteURL) async throws -> DocumentContext {
+    let (stdlib, isStdlibDocument) = getStdlibPath(url)
+    if !isStdlibDocument, let (key, project) = await cargoModule(for: url) {
+      let document = try document(at: url)
+      let analysis = cargoAnalysis(for: key, project: project, document: document, stdlib: stdlib)
+      do {
+        let program = try await analysis.task.value
+        if projectPrograms[key]?.id != analysis.id {
+          try Task.checkCancellation()
+          return try await getDocumentContext(at: url)
+        }
+        if program.sourceFile(named: url.localFileName) == nil {
+          // A file may be opened through an alias of the path recorded in Cargo metadata.
+          projectPrograms.removeValue(forKey: key)
+          let refreshed = cargoAnalysis(
+            for: key, project: project, document: document, stdlib: stdlib)
+          let refreshedProgram = try await refreshed.task.value
+          if projectPrograms[key]?.id != refreshed.id {
+            try Task.checkCancellation()
+            return try await getDocumentContext(at: url)
+          }
+          return DocumentContext(document, program: refreshedProgram)
+        }
+        return DocumentContext(document, program: program)
+      } catch {
+        if projectPrograms[key]?.id == analysis.id { projectPrograms.removeValue(forKey: key) }
+        throw error
+      }
     }
 
-    return try await implicitlyRegisterDocument(url: at)
+    let path = url.url.resolvingSymlinksInPath()
+    if let cached = documents[path], cached.url == url { return cached }
+    let document = try document(at: url)
+
+    do {
+      let program = try await buildStandaloneProgram(url: url, text: document.text)
+      let context = DocumentContext(document, program: program)
+      if let open = openDocuments[path], open.version == document.version,
+        open.text == document.text
+      {
+        documents[path] = context
+      }
+      return context
+    } catch {
+      logger.error("Failed to build program for \(url): \(error)")
+      return DocumentContext(document, program: Program())
+    }
   }
 
 }

@@ -22,7 +22,7 @@ let serverCapabilities: ServerCapabilities = {
     ))
 
   c.diagnosticProvider = .optionA(
-    DiagnosticOptions(interFileDependencies: false, workspaceDiagnostics: false))
+    DiagnosticOptions(interFileDependencies: true, workspaceDiagnostics: false))
 
   c.hoverProvider = .optionA(true)
   c.executeCommandProvider = .init(commands: ["givens"])

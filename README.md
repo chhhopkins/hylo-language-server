@@ -32,6 +32,24 @@ Arguments:
 Returns:
 - `string[]` - the list of stringified givens at the cursor position
 
+## Cargo projects
+
+Open the package directory in your editor with Cargo on the language server's `PATH`. Declare the
+Hylo sources and their direct imports in `Cargo.toml`.
+
+```toml
+[package.metadata.hylo.modules.Library]
+sources = ["Sources/Library"]
+
+[package.metadata.hylo.modules.App]
+sources = ["Sources/App/main.hylo"]
+imports = ["Library"]
+```
+
+Source paths are relative to the package manifest. They may point to a Hylo file or a directory.
+The server reads local Cargo metadata and analyzes these modules in memory. Your Cargo build script
+continues to handle native libraries and linking.
+
 ## Developing
 
 The project only requires Swift 6.2 and NodeJS for the VSCode extension. You can use the development container to set up a development environment easily.

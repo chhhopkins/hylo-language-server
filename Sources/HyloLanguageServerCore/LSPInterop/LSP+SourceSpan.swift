@@ -30,8 +30,8 @@ extension LanguageServerProtocol.LSPRange {
 extension LanguageServerProtocol.Position {
 
   public init(_ pos: SourcePosition) {
-    let (line, column) = pos.lineAndUTF16Offset
-    self.init(line: line, character: column)
+    let location = pos.lineAndUTF16Offset
+    self.init(line: location.line, character: location.offset)
   }
 
 }
