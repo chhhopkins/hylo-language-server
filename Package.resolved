@@ -1,5 +1,5 @@
 {
-  "originHash" : "8932895a712c769bde2194f2599f85cdeb5484c6e62f98f750c73639d376114d",
+  "originHash" : "a897c449e388fc99167106995d0ed89183188300bcd8827813001358eeeb0d42",
   "pins" : [
     {
       "identity" : "archivist",
@@ -40,8 +40,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ChimeHQ/LanguageServerProtocol",
       "state" : {
-        "revision" : "f7879c782c0845af9c576de7b8baedd946237286",
-        "version" : "0.14.0"
+        "revision" : "82770aa7d6e54e52f3b4339c49a64ee794ad1cfe",
+        "version" : "0.14.1"
       }
     },
     {
