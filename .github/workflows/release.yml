@@ -34,7 +34,11 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             exit 0 # Release already exists, nothing to do.
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --generate-notes --latest=false --title "$TAG"
+          release_flags=()
+          if [[ "$TAG" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --latest=false --title "$TAG" "${release_flags[@]}"
         shell: bash
 
   build-distributable:
@@ -44,12 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04,     target: linux-x64 }
-          - { os: ubuntu-24.04-arm, target: linux-arm64 }
-          - { os: macos-15,         target: macos-arm64 }
-          - { os: macos-15-intel,   target: macos-x64 }
-          - { os: windows-2025,     target: windows-x64 }
-          - { os: windows-11-arm,   target: windows-arm64 }
+          - { os: macos-26, target: macos-arm64 }
 
     runs-on: ${{ matrix.os }}
     env: &distributable-env
@@ -64,19 +63,12 @@ jobs:
       - name: Set up Swift
         uses: SwiftyLab/setup-swift@latest
         with:
-          swift-version: "6.2"
+          swift-version: "6.3"
 
-      - name: Build distributable
-        run: swift build -c release --verbose --product hylo-language-server --static-swift-stdlib
-        shell: pwsh
-
-      - name: Locate distributable
-        id: locate
+      - name: Test and build distributable
         run: |
-          $ErrorActionPreference = 'Stop'
-          $binPath = (swift build -c release --product hylo-language-server --static-swift-stdlib --show-bin-path).Trim()
-          "bin_path=$binPath" >> $env:GITHUB_OUTPUT
-        shell: pwsh
+          swift test
+          swift build -c release --product hylo-language-server
 
       - name: Assemble portable bundle
         uses: hylo-lang/swift-portable-tool-bundler@v1.0.0
@@ -86,29 +78,35 @@ jobs:
 
       - name: Archive distributable
         run: |
-          $ErrorActionPreference = 'Stop'
-          $binPath = '${{ runner.temp }}/bundle'
-          Set-Content -Path (Join-Path $binPath 'version.txt') -Value $env:TAG -NoNewline -Encoding ascii
-
-          $archive = Join-Path $env:RUNNER_TEMP "$($env:ARTIFACT_NAME).tar.zst"
-          if (Test-Path $archive) { Remove-Item -Force $archive }
-          tar --zstd -cf $archive -C $binPath .
-        shell: pwsh
+          bundle="$RUNNER_TEMP/bundle"
+          cp LICENSE "$bundle/LICENSE"
+          cp hylo-new/LICENSE "$bundle/LICENSE-hylo-new"
+          printf '%s\n' "$TAG" > "$bundle/version.txt"
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/$ARTIFACT_NAME.tar.gz" -C "$bundle" .
+          COPYFILE_DISABLE=1 tar --zstd -cf "$RUNNER_TEMP/$ARTIFACT_NAME.tar.zst" -C "$bundle" .
+          cd "$RUNNER_TEMP"
+          shasum -a 256 "$ARTIFACT_NAME.tar.gz" "$ARTIFACT_NAME.tar.zst" > "$ARTIFACT_NAME.sha256"
 
       - name: Upload distributable artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}.tar.zst
+          path: |
+            ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}.tar.gz
+            ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}.tar.zst
+            ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}.sha256
           if-no-files-found: error
           retention-days: 2
 
   verify-and-publish-distributable:
-    name: Verify and publish distributable (${{ matrix.target }})
+    name: Verify and attach distributable (${{ matrix.target }})
     needs: build-distributable
     strategy: *distributable-strategy
     runs-on: ${{ matrix.os }}
     env: *distributable-env
+    defaults:
+      run:
+        working-directory: ${{ runner.temp }}/dist
 
     steps:
       - name: Download distributable artifact
@@ -117,23 +115,19 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}
           path: ${{ runner.temp }}/dist
 
-      - name: Verify distributable in a Swift-free environment
+      - name: Verify both archives
         run: |
-          $ErrorActionPreference = 'Stop'
-          $archive = Join-Path $env:RUNNER_TEMP "dist/$($env:ARTIFACT_NAME).tar.zst"
-          $extract = Join-Path $env:RUNNER_TEMP 'extracted'
-          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
-          New-Item -ItemType Directory -Force -Path $extract | Out-Null
-          tar --zstd -xf $archive -C $extract
-
-          & (Join-Path $extract 'hylo-language-server') --help
-        shell: pwsh
+          shasum -a 256 -c "$ARTIFACT_NAME.sha256"
+          for extension in tar.gz tar.zst; do
+            extract="$(mktemp -d)"
+            tar -xf "$ARTIFACT_NAME.$extension" -C "$extract"
+            test "$(cat "$extract/version.txt")" = "$TAG"
+            test -d "$extract/Hylo_StandardLibrary.bundle"
+            "$extract/hylo-language-server" --help
+          done
 
       - name: Upload distributable to draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $archive = Join-Path $env:RUNNER_TEMP "dist/$($env:ARTIFACT_NAME).tar.zst"
-          gh release upload "$env:TAG" $archive --repo "$env:GITHUB_REPOSITORY" --clobber
-        shell: pwsh
+          gh release upload "$TAG" "$ARTIFACT_NAME.tar.gz" "$ARTIFACT_NAME.tar.zst" "$ARTIFACT_NAME.sha256" --repo "$GITHUB_REPOSITORY" --clobber

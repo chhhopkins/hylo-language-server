@@ -15,7 +15,7 @@ The Hylo language server currently supports the following LSP features:
 - Diagnostics
 - Document highlight (for highlighting names referring to the same entity as the cursor)
 - Document symbols (for showing the outline of the document)
-- Hover (currently only shows the type, needs to be improved)
+- Hover with function signatures, documentation, and source locations
 - Find references
 - Rename
 - Semantic tokens (used for semantic syntax highlighting)
@@ -52,7 +52,7 @@ continues to handle native libraries and linking.
 
 ## Developing
 
-The project only requires Swift 6.2 and NodeJS for the VSCode extension. You can use the development container to set up a development environment easily.
+Build the server with Swift 6.3 or newer. The VSCode extension also uses Node.js.
 
 To build and install a local dev version of the LSP + VSCode extension that has the LSP executables bundled:
 
@@ -71,12 +71,23 @@ The project uses `swift-format` bundled by the Swift toolchain to enforce a cons
 - Use `./format.sh` to format the code.
 - Use `./lint.sh` to check the code.
 
+## Installing the Cargo-aware preview
+
+The preview archive targets Apple Silicon on macOS 26 or newer. Download the
+`hylo-language-server-macos-arm64.tar.gz` archive from this fork's
+[releases](https://github.com/ChopkinsAtMethod/hylo-language-server/releases).
+Extract it into its own directory and keep `Hylo_StandardLibrary.bundle` next to
+the executable. The corresponding `.sha256` file lists the checksum for each
+archive.
+
+Configure your editor to launch the extracted `hylo-language-server` with
+`--stdio`. In Zed, set the binary path in `lsp.hylo-lsp.binary.path`.
+Cargo must be on the language server's PATH for Cargo project discovery.
+Hylo compiler version 0.0.9 is the tested build toolchain.
+
 ## Publishing
-To publish a new release, push a tag to the repository of the form `vX.Y.Z`.
 
-```
-git tag v0.0.17
-git push origin v0.0.17
-```
-
-The VSCode extension automatically downloads the latest LSP binary release from GitHub releases.
+A version tag such as `v0.1.0-cargo.1` triggers the release workflow. It runs Swift
+tests, builds the server on macOS ARM64, and attaches verified archives to a
+draft GitHub release. Review the draft and smoke-test an extracted archive
+against a Cargo project before publishing.
