@@ -104,9 +104,6 @@ jobs:
     strategy: *distributable-strategy
     runs-on: ${{ matrix.os }}
     env: *distributable-env
-    defaults:
-      run:
-        working-directory: ${{ runner.temp }}/dist
 
     steps:
       - name: Download distributable artifact
@@ -117,6 +114,7 @@ jobs:
 
       - name: Verify both archives
         run: |
+          cd "$RUNNER_TEMP/dist"
           shasum -a 256 -c "$ARTIFACT_NAME.sha256"
           for extension in tar.gz tar.zst; do
             extract="$(mktemp -d)"
@@ -130,4 +128,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cd "$RUNNER_TEMP/dist"
           gh release upload "$TAG" "$ARTIFACT_NAME.tar.gz" "$ARTIFACT_NAME.tar.zst" "$ARTIFACT_NAME.sha256" --repo "$GITHUB_REPOSITORY" --clobber

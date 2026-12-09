@@ -87,7 +87,7 @@ Hylo compiler version 0.0.9 is the tested build toolchain.
 
 ## Publishing
 
-A version tag such as `v0.1.0-cargo.1` triggers the release workflow. It runs Swift
+A version tag such as `v0.1.0-cargo.2` triggers the release workflow. It runs Swift
 tests, builds the server on macOS ARM64, and attaches verified archives to a
 draft GitHub release. Review the draft and smoke-test an extracted archive
 against a Cargo project before publishing.
