@@ -36,7 +36,10 @@ final class CargoProjectTests: XCTestCase {
       """, to: "Cargo.toml")
     _ = try write("", to: "src/lib.rs")
     _ = try write("fun storedValue() -> Int { 42 }", to: "library/storage.hylo")
-    let diskLibrary = "public fun reading() -> Int { storedValue() }"
+    let diskLibrary = """
+      /// Returns the stored measurement.
+      public fun reading() -> Int { storedValue() }
+      """
     let library = try write(diskLibrary, to: "library/api.hylo")
     let source = try MarkedSource(
       """
@@ -51,6 +54,12 @@ final class CargoProjectTests: XCTestCase {
 
     let initial = try await context.diagnostics(uri: app)
     XCTAssertEqual(initial.items?.map(\.message), [])
+    let hover = try await context.hover(uri: app, at: source.markers[0])
+    let contents = extractHoverContent(try XCTUnwrap(hover).contents)
+    XCTAssertTrue(contents.contains("public fun reading() -> Int"), contents)
+    XCTAssertTrue(contents.contains("Returns the stored measurement."), contents)
+    XCTAssertTrue(contents.contains("api.hylo:2"), contents)
+    XCTAssertFalse(contents.contains("storedValue()"), contents)
     let definition = try await context.definition(uri: app, at: source.markers[0])
     guard case .optionA(let location) = definition else {
       return XCTFail("Expected a single definition in the unopened library")

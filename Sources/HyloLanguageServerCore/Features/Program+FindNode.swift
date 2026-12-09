@@ -7,9 +7,16 @@ extension Program {
   public func innermostTree(
     containing position: SourcePosition, reportingLogsTo logger: Logger, in f: SourceFile.ID
   ) -> AnySyntaxIdentity? {
+    trees(containing: position, in: f).node
+  }
+
+  /// Finds the innermost syntax node and its closest enclosing call, if any.
+  func trees(containing position: SourcePosition, in f: SourceFile.ID)
+    -> (node: AnySyntaxIdentity?, call: Call.ID?)
+  {
     var v = NodeFinder(position)
     visit(topLevelDeclarations(in: f), calling: &v)
-    return v.deepestMatch
+    return (v.deepestMatch, v.enclosingCall)
   }
 
 }
@@ -21,6 +28,10 @@ private struct NodeFinder: SyntaxVisitor {
 
   let targetPosition: SourcePosition
   private(set) var deepestMatch: AnySyntaxIdentity?
+  /// The nearest call enclosing the deepest match, including that node if it is a call.
+  private(set) var enclosingCall: Call.ID?
+  /// Matching calls on the current descent through the syntax tree.
+  private var calls: [(depth: Int, id: Call.ID)] = []
   private var deepestMatchDepth: Int = -1
   private var currentDepth: Int = 0
 
@@ -29,10 +40,17 @@ private struct NodeFinder: SyntaxVisitor {
   }
 
   mutating func willEnter(_ n: AnySyntaxIdentity, in program: Program) -> Bool {
-    if program[n].site.region.containsInclusive(targetPosition.index) {
+    let site = program[n].site
+    guard site.source.name == targetPosition.source.name else { return false }
+
+    if site.region.containsInclusive(targetPosition.index) {
+      if let call = program.cast(n, to: Call.self) {
+        calls.append((currentDepth, call))
+      }
       if currentDepth > deepestMatchDepth {
         deepestMatchDepth = currentDepth
         deepestMatch = n
+        enclosingCall = calls.last?.id
       }
     } else {
       if program.isScope(n) {
@@ -48,6 +66,9 @@ private struct NodeFinder: SyntaxVisitor {
 
   public mutating func willExit(_ node: AnySyntaxIdentity, in program: Program) {
     currentDepth -= 1
+    if calls.last?.depth == currentDepth {
+      calls.removeLast()
+    }
   }
 
 }

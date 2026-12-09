@@ -35,30 +35,91 @@ final class HoverTests: XCTestCase {
 
   // MARK: - Basic Hover Tests
 
-  func testHoverOnFunctionName() async throws {
-    // Test hover information on a function
+  func testHoverShowsFunctionDetailsAtDeclarationAndCall() async throws {
     let source = try MarkedSource(
       """
-      fun factorial(_ n: Int) -> Int {
-        if n < 2 { 1 } else { n * factorial(n - 1) }
+      /// Computes the product of the integers through n.
+      fun 2️⃣factorial(_ n: Int) -> Int {
+        if n < 2 { 1 } else { n * factorial(n: n - 1) }
       }
 
       public fun main() {
-        let _ = 0️⃣factorial(6)
+        let _ = 0️⃣factorial(  1️⃣ n: 6)
+      }
+      """)
+
+    let uri = try await context.openDocument(source, uri: "file:///test/Local.hylo")
+    let diagnostics = try await context.diagnostics(uri: uri)
+    XCTAssertEqual(diagnostics.items?.map(\.message), [])
+    for marker in [0, 1, 2] {
+      let hover = try await context.hover(uri: uri, at: source.markers[marker])
+      let contents = extractHoverContent(try XCTUnwrap(hover).contents)
+
+      XCTAssertTrue(contents.contains("fun factorial(_ n: Int) -> Int"), contents)
+      XCTAssertTrue(contents.contains("Computes the product of the integers through n."), contents)
+      XCTAssertTrue(contents.contains("Local.hylo:2"), contents)
+      XCTAssertFalse(contents.contains("if n < 2"), contents)
+    }
+  }
+
+  func testHoverShowsAccessAndMatchesArgumentsAfterAnOmittedDefault() async throws {
+    let source = try MarkedSource(
+      """
+      fun bump(by: Int = 1, _ value: inout Int) {
+        &value = value + by
+      }
+
+      public fun main() {
+        var count = 0
+        0️⃣bump(1️⃣value: &2️⃣count)
       }
       """)
 
     let uri = try await context.openDocument(source)
-    let hover = try await context.hover(uri: uri, at: source.markers[0])
+    let diagnostics = try await context.diagnostics(uri: uri)
+    XCTAssertEqual(diagnostics.items?.map(\.message), [])
 
-    assertHoverEquals(
-      hover,
+    let callee = try await context.hover(uri: uri, at: source.markers[0])
+    let signature = extractHoverContent(try XCTUnwrap(callee).contents)
+    XCTAssertTrue(signature.contains("`by` · `let`"), signature)
+    XCTAssertTrue(signature.contains("`value` · `inout`"), signature)
+    XCTAssertFalse(signature.contains("**Argument"), signature)
+
+    for marker in [1, 2] {
+      let hover = try await context.hover(uri: uri, at: source.markers[marker])
+      let contents = extractHoverContent(try XCTUnwrap(hover).contents)
+      XCTAssertTrue(contents.contains("**Argument `value`** · `inout` · `Int`"), contents)
+      XCTAssertFalse(contents.contains("**Argument `by`**"), contents)
+    }
+  }
+
+  func testHoverShowsMethodReceiverAndInstantiatedArgumentType() async throws {
+    let source = try MarkedSource(
       """
-      ```hylo
-      [Void](n: let Int) let -> Int
-      ```
-      NameExpression
+      struct Counter {
+        public memberwise init
+        public fun update<T>(value: inout T) inout {}
+      }
+
+      public fun main() {
+        var counter = Counter()
+        var count = 0
+        &counter.0️⃣update<Int>(&1️⃣count)
+      }
       """)
+
+    let uri = try await context.openDocument(source)
+    let diagnostics = try await context.diagnostics(uri: uri)
+    XCTAssertEqual(diagnostics.items?.map(\.message), [])
+
+    let callee = try await context.hover(uri: uri, at: source.markers[0])
+    let signature = extractHoverContent(try XCTUnwrap(callee).contents)
+    XCTAssertTrue(signature.contains("public fun update<T>(value: inout T) inout"), signature)
+    XCTAssertTrue(signature.contains("**Receiver `self`** · `inout`"), signature)
+
+    let argument = try await context.hover(uri: uri, at: source.markers[1])
+    let access = extractHoverContent(try XCTUnwrap(argument).contents)
+    XCTAssertTrue(access.contains("**Argument `value`** · `inout` · `Int`"), access)
   }
 
   func testHoverOnVariable() async throws {
