@@ -18,21 +18,6 @@ final class HoverTests: XCTestCase {
     context = try await LSPTestContext.make(tag: "HoverTests", rootUri: "file:///test")
   }
 
-  private func assertHoverEquals(
-    _ hover: HoverResponse,
-    _ expectedText: String,
-    file: StaticString = #filePath,
-    line: UInt = #line
-  ) {
-    guard let hover else {
-      XCTFail("Expected non-nil hover response", file: file, line: line)
-      return
-    }
-
-    let content = extractHoverContent(hover.contents)
-    XCTAssertEqual(content, expectedText, file: file, line: line)
-  }
-
   // MARK: - Basic Hover Tests
 
   func testHoverShowsFunctionDetailsAtDeclarationAndCall() async throws {
@@ -122,6 +107,101 @@ final class HoverTests: XCTestCase {
     XCTAssertTrue(access.contains("**Argument `value`** · `inout` · `Int`"), access)
   }
 
+  func testHoverShowsTraitDetailsAtDeclarationAndConformance() async throws {
+    let source = try MarkedSource(
+      """
+      public trait Base {}
+
+      /// A value that can be rendered.
+      public trait 0️⃣Renderable refines Base {
+        fun render() -> Int
+      }
+
+      public struct Picture is Base & 1️⃣Renderable & 2️⃣Deinitializable {
+        public fun render() -> Int { 42 }
+      }
+      """)
+
+    let uri = try await context.openDocument(source, uri: "file:///test/Render.hylo")
+    let diagnostics = try await context.diagnostics(uri: uri)
+    XCTAssertEqual(diagnostics.items?.map(\.message), [])
+
+    for marker in [0, 1] {
+      let hover = try await context.hover(uri: uri, at: source.markers[marker])
+      let contents = extractHoverContent(try XCTUnwrap(hover).contents)
+      XCTAssertTrue(contents.contains("public trait Renderable refines Base"), contents)
+      XCTAssertTrue(contents.contains("fun render() -> Int"), contents)
+      XCTAssertTrue(contents.contains("A value that can be rendered."), contents)
+      XCTAssertTrue(contents.contains("Render.hylo:4"), contents)
+    }
+
+    let hover = try await context.hover(uri: uri, at: source.markers[2])
+    let contents = extractHoverContent(try XCTUnwrap(hover).contents)
+    XCTAssertTrue(contents.contains("public trait Deinitializable"), contents)
+    XCTAssertTrue(contents.contains("fun deinit() sink"), contents)
+    XCTAssertTrue(contents.contains("A type whose values can be destroyed."), contents)
+    XCTAssertTrue(contents.contains("Deinitializable.hylo:"), contents)
+    XCTAssertFalse(contents.contains("NameExpression"), contents)
+  }
+
+  func testHoverSharesDefinitionTargetsAcrossDeclarationKinds() async throws {
+    let source = try MarkedSource(
+      """
+      type Count = Int
+
+      struct Meter {
+        var total: 0️⃣Count
+        memberwise init
+      }
+
+      enum Level is Deinitializable { case low }
+
+      /// Inspects the provided item.
+      fun inspect<T>(_ item: 1️⃣T) {
+        let _ = 2️⃣item
+      }
+
+      fun read(_ meter: 3️⃣Meter) -> 4️⃣Int {
+        meter.5️⃣total + 0
+      }
+
+      public fun main() {
+        let level: 6️⃣Level = .low
+        let count = 42
+        let _ = 7️⃣count
+      }
+      """)
+
+    let uri = try await context.openDocument(source, uri: "file:///test/Definitions.hylo")
+    let diagnostics = try await context.diagnostics(uri: uri)
+    XCTAssertEqual(diagnostics.items?.map(\.message), [])
+
+    let signatures = [
+      "type Count = Int", "T", "_ item: T", "struct Meter",
+      "public struct Int", "var total: Count", "enum Level", "let count: Int",
+    ]
+    for (marker, signature) in signatures.enumerated() {
+      let position = source.markers[marker]
+      let definition = try await context.definition(uri: uri, at: position)
+      guard case .optionA(let location) = definition else {
+        XCTFail("Expected a definition for \(signature)")
+        continue
+      }
+      let file = try XCTUnwrap(URL(string: location.uri)).lastPathComponent
+      let line = location.range.start.line + 1
+      let hover = try await context.hover(uri: uri, at: position)
+      let contents = extractHoverContent(try XCTUnwrap(hover).contents)
+      XCTAssertTrue(contents.contains(signature), contents)
+      XCTAssertTrue(contents.contains("Defined in `\(file):\(line)`"), contents)
+      XCTAssertFalse(contents.contains("NameExpression"), contents)
+      if marker == 4 {
+        XCTAssertTrue(contents.contains("A signed integer value."), contents)
+      } else if marker == 2 {
+        XCTAssertFalse(contents.contains("Inspects the provided item."), contents)
+      }
+    }
+  }
+
   func testHoverOnVariable() async throws {
     // Test hover on a variable
     let source = try MarkedSource(
@@ -136,18 +216,11 @@ final class HoverTests: XCTestCase {
     let hover = try await context.hover(uri: uri, at: source.markers[0])
 
     let contents = extractHoverContent(try XCTUnwrap(hover).contents)
-    XCTAssertEqual(
-      contents,
-      """
-      ```hylo
-      Int
-      ```
-      NameExpression
-      """)
+    XCTAssertTrue(contents.contains("let x: Int"), contents)
+    XCTAssertTrue(contents.contains("Defined in "), contents)
   }
 
-  func testHoverOnExpression() async throws {
-    // Test with a more complex expression
+  func testHoverOnOperatorCallShowsDefinitionAndResultType() async throws {
     let source = try MarkedSource(
       """
       public fun main() {
@@ -158,16 +231,18 @@ final class HoverTests: XCTestCase {
       """)
 
     let uri = try await context.openDocument(source)
-    let hover = try await context.hover(uri: uri, at: source.markers[0])
-
-    assertHoverEquals(
-      hover,
-      """
-      ```hylo
-      Int
-      ```
-      Call
-      """)
+    let position = source.markers[0]
+    let definition = try await context.definition(uri: uri, at: position)
+    guard case .optionA(let location) = definition else {
+      return XCTFail("Expected the operator definition")
+    }
+    let file = try XCTUnwrap(URL(string: location.uri)).lastPathComponent
+    let hover = try await context.hover(uri: uri, at: position)
+    let contents = extractHoverContent(try XCTUnwrap(hover).contents)
+    XCTAssertTrue(contents.contains("fun infix+("), contents)
+    XCTAssertTrue(
+      contents.contains("Defined in `\(file):\(location.range.start.line + 1)`"), contents)
+    XCTAssertTrue(contents.contains("Result type `Int`"), contents)
   }
 
   // MARK: - Invariant Tests

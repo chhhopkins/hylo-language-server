@@ -18,6 +18,7 @@ public enum HyloSemanticTokenType: UInt32, CaseIterable {
   case namespace
   case enumMember
   case unknown
+  case trait
 
   public var description: String {
     return String(describing: self)

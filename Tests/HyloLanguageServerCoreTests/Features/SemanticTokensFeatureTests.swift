@@ -44,6 +44,35 @@ final class SemanticTokensFeatureTests: XCTestCase {
       })
   }
 
+  func testSemanticTokensDescribeAdjunctConformanceList() async throws {
+    let text = "public struct Item is Deinitializable /* & */ & Movable {}"
+    let source = try MarkedSource(text)
+    let uri = try await context.openDocument(source)
+    let response = try await context.semanticTokens(uri: uri)
+    let tokens = try XCTUnwrap(response).decode()
+
+    let names = tokens.map { token in
+      let offset = text.index(text.startIndex, offsetBy: Int(token.char))
+      let end = text.index(offset, offsetBy: Int(token.length))
+      return "\(text[offset..<end]):\(token.type)"
+    }
+    XCTAssertEqual(
+      names,
+      [
+        "public:\(HyloSemanticTokenType.keyword.rawValue)",
+        "struct:\(HyloSemanticTokenType.keyword.rawValue)",
+        "Item:\(HyloSemanticTokenType.type.rawValue)",
+        "is:\(HyloSemanticTokenType.keyword.rawValue)",
+        "Deinitializable:\(HyloSemanticTokenType.trait.rawValue)",
+        "&:\(HyloSemanticTokenType.operator.rawValue)",
+        "Movable:\(HyloSemanticTokenType.trait.rawValue)",
+      ])
+    let separator = try XCTUnwrap(
+      tokens.first { $0.type == HyloSemanticTokenType.operator.rawValue })
+    XCTAssertEqual(
+      separator.char, UInt32("public struct Item is Deinitializable /* & */ ".utf16.count))
+  }
+
 }
 
 extension LSPTestContext {

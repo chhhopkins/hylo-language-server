@@ -211,10 +211,7 @@ where TopLevelDeclarations.Element == DeclarationIdentity {
       addSyntax(representation.erased)
     }
 
-    // Add conformances
-    for c in d.conformances {
-      addSyntax(c.erased)
-    }
+    addAdjunctConformances(d.conformances)
 
     // Add members
     addMembers(d.members)
@@ -271,6 +268,8 @@ where TopLevelDeclarations.Element == DeclarationIdentity {
   mutating func addToken(
     range: SourceSpan, type: HyloSemanticTokenType, modifiers: HyloSemanticTokenModifier = []
   ) {
+    // Synthesized syntax can be anchored at a zero-width position in the source.
+    guard !range.region.isEmpty else { return }
     tokens.append(SemanticToken(range: range, type: type, modifiers: modifiers))
   }
 
@@ -384,12 +383,44 @@ where TopLevelDeclarations.Element == DeclarationIdentity {
       addContextParameters(d.contextParameters)
     }
 
-    // Add the witness (static call)
-    addSyntax(d.witness.erased)
+    addConformanceWitness(d.witness)
 
     // Add members if present
     if let members = d.members {
       addMembers(members)
+    }
+  }
+
+  /// Highlights the shared introducer, trait references, and separators of an adjunct list.
+  mutating func addAdjunctConformances(_ conformances: [ConformanceDeclaration.ID]) {
+    guard let first = conformances.first else { return }
+    let introducer = program[first].introducer
+    addKeyword(at: introducer.site)
+
+    var lexer = Lexer(tokenizing: introducer.site.source)
+    for (index, id) in conformances.enumerated() {
+      if index > 0, let separator = lexer.next(), separator.tag == .ampersand {
+        addToken(range: separator.site, type: .operator)
+      }
+      let conformance = program[id]
+      addConformanceWitness(conformance.witness)
+      lexer.restore(conformance.site.region.upperBound)
+    }
+  }
+
+  /// Highlights the trait name and the written arguments of a conformance witness.
+  mutating func addConformanceWitness(_ witness: StaticCall.ID) {
+    let call = program[witness]
+    if let callee = program.cast(call.callee, to: NameExpression.self) {
+      let name = program[callee]
+      if let qualification = name.qualification { addSyntax(qualification.erased) }
+      addToken(range: name.name.site, type: .trait)
+    } else {
+      addSyntax(call.callee.erased)
+    }
+
+    for argument in call.arguments {
+      addSyntax(argument.erased)
     }
   }
 
@@ -412,7 +443,7 @@ where TopLevelDeclarations.Element == DeclarationIdentity {
     addKeyword(at: d.introducer.site)
 
     // Add trait name
-    addToken(range: d.identifier.site, type: .type, modifiers: .declaration)
+    addToken(range: d.identifier.site, type: .trait, modifiers: .declaration)
 
     // Add generic parameters
     for p in d.parameters {
@@ -440,10 +471,7 @@ where TopLevelDeclarations.Element == DeclarationIdentity {
       addSyntax(param.erased)
     }
 
-    // Add conformances
-    for conformance in d.conformances {
-      addSyntax(conformance.erased)
-    }
+    addAdjunctConformances(d.conformances)
 
     // Add members
     addMembers(d.members)
